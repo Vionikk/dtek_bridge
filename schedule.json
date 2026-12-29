@@ -1,0 +1,60 @@
+{
+  "version": 1,
+  "updated_at": "2026-12-29T20:01:49.201592+02:00",
+  "source": "dtek-krem.com.ua",
+  "region": "kr",
+  "today_date": "2026-12-29",
+  "tomorrow_date": "2026-12-30",
+  "emergency": true,
+  "emergency_notice": "енергія? Шановні клієнти! За наказом НЕК Укренерго введені екстрені відключення електроенергії. Графіки відключень при цьому не діють. Будь ласка, розумно споживайте електроене",
+  "groups": {
+    "1.1": {
+      "today": null,
+      "tomorrow": null
+    },
+    "1.2": {
+      "today": null,
+      "tomorrow": null
+    },
+    "2.1": {
+      "today": null,
+      "tomorrow": null
+    },
+    "2.2": {
+      "today": null,
+      "tomorrow": null
+    },
+    "3.1": {
+      "today": null,
+      "tomorrow": null
+    },
+    "3.2": {
+      "today": null,
+      "tomorrow": null
+    },
+    "4.1": {
+      "today": null,
+      "tomorrow": null
+    },
+    "4.2": {
+      "today": null,
+      "tomorrow": null
+    },
+    "5.1": {
+      "today": null,
+      "tomorrow": null
+    },
+    "5.2": {
+      "today": null,
+      "tomorrow": null
+    },
+    "6.1": {
+      "today": null,
+      "tomorrow": null
+    },
+    "6.2": {
+      "today": null,
+      "tomorrow": null
+    }
+  }
+}

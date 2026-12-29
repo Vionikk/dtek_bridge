@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import time
 from datetime import datetime, timedelta
@@ -57,6 +58,43 @@ _STATE = {
 }
 
 
+# Оголошення про аварійні/екстрені відключення у видимому тексті сторінки.
+_EMERGENCY_RE = re.compile(r"(?:аварійн|екстрен)[^.!?\n]{0,60}?(?:відключен|вимкнен)", re.IGNORECASE)
+
+# Оголошення буває картинкою (2026-12-29) — тоді зачіпка лише в alt або імені файлу.
+_EMERGENCY_IMAGE_RE = re.compile(r"аварійн|екстрен|avari[ij]|ekstren|emergency", re.IGNORECASE)
+
+# Видимі великі зображення, найбільші першими (іконки й лічильники відсіяно).
+_IMAGES_JS = """() => [...document.images]
+  .map(i => ({src: i.currentSrc || i.src, alt: i.alt, r: i.getBoundingClientRect()}))
+  .filter(i => i.r.width >= 200 && i.r.height >= 100)
+  .sort((a, b) => b.r.width * b.r.height - a.r.width * a.r.height)
+  .map(i => `${i.src.slice(0, 200)} alt=${i.alt}`)"""
+
+
+class EmergencyOutagesError(Exception):
+    """На сайті оголошено аварійні відключення, графіка (`fact`) немає — пропускаємо."""
+
+
+def find_emergency_notice(text: str) -> str | None:
+    """Уривок тексту навколо оголошення про аварійні відключення або None."""
+    m = _EMERGENCY_RE.search(text)
+    if m is None:
+        return None
+    return " ".join(text[max(0, m.start() - 60) : m.end() + 100].split())
+
+
+def find_emergency_image(images: list[str]) -> str | None:
+    """Перше зображення, чиї src/alt вказують на аварійні відключення, або None."""
+    return next((i for i in images if _EMERGENCY_IMAGE_RE.search(i)), None)
+
+
+def _annotate(level: str, message: str) -> None:
+    """Анотація GitHub Actions: видно на сторінці запуску, не відкриваючи лог."""
+    escaped = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    print(f"::{level}::{escaped}")
+
+
 def _looks_blocked(html: str) -> bool:
     low = html.lower()
     return "_incapsula_resource" in low or "incapsula" in low or "request unsuccessful" in low
@@ -88,6 +126,15 @@ def scrape_fact(region: str, attempts: int = 3, timeout_ms: int = 60_000) -> dic
                         print(f"[спроба {attempt}/{attempts}] {last_err} — перезавантажую…")
                         page.wait_for_timeout(5_000)
                         continue
+                    if _FACT_RE.search(html) is None:
+                        # Лише коли графіка нема: сама згадка аварійних відключень
+                        # (меню, довідка) не має ховати наявний графік. inner_text —
+                        # тільки видимий текст, без прихованих блоків і скриптів.
+                        notice = find_emergency_notice(
+                            page.inner_text("body")
+                        ) or find_emergency_image(page.evaluate(_IMAGES_JS))
+                        if notice is not None:
+                            raise EmergencyOutagesError(notice)
                     return extract_fact(html)
                 except (PlaywrightError, ValueError) as e:
                     # PlaywrightError — база і для TimeoutError, і для мережевих
@@ -99,6 +146,8 @@ def scrape_fact(region: str, attempts: int = 3, timeout_ms: int = 60_000) -> dic
             try:
                 html = page.content()
                 diag = f"title={page.title()!r}, html_len={len(html)}, incapsula={_looks_blocked(html)}"
+                diag += f", текст={' '.join(page.inner_text('body').split())[:300]!r}"
+                diag += f", зображення={page.evaluate(_IMAGES_JS)[:5]}"
             except Exception:
                 diag = "сторінку не вдалося прочитати"
             raise RuntimeError(f"не отримав fact за {attempts} спроб ({last_err}); {diag}")
@@ -225,7 +274,18 @@ def main() -> None:
     args = ap.parse_args()
 
     groups = [g.strip() for g in args.groups.split(",") if g.strip()]
-    fact = scrape_fact(args.region)
+    try:
+        fact = scrape_fact(args.region)
+    except EmergencyOutagesError as e:
+        # Не збій: файли не пишемо, а workflow за цим прапорцем пропускає публікацію.
+        _annotate("notice", f"Аварійні відключення, графіка немає — пропускаю. На сайті: {e}")
+        if output := os.environ.get("GITHUB_OUTPUT"):
+            with open(output, "a", encoding="utf-8") as f:
+                f.write("skipped=true\n")
+        return
+    except RuntimeError as e:
+        _annotate("error", str(e))
+        raise
 
     with open(args.raw_out, "w", encoding="utf-8") as f:
         json.dump(fact, f, ensure_ascii=False, indent=2)

@@ -51,13 +51,17 @@ jobs:
       - run: python -m playwright install-deps chromium
 
       - name: Scrape
+        id: scrape
         run: python scraper.py --region kr --out schedule.json --raw-out raw_fact.json
 
       # Гілка data — завжди РІВНО один коміт: orphan + push --force. Історія графіків
       # нікому не потрібна, а коміт на кожен запуск роздував би репозиторій.
       # Пушимо щоразу, навіть без змін у графіку: updated_at — це "пульс" містка,
       # по ньому Pi відрізняє живий скрейпер від мертвого (max_age_minutes).
+      # skipped=true — на сайті аварійні відключення замість графіка: публікувати нічого,
+      # запуск лишається зеленим, а в data лишається останній відомий графік.
       - name: Publish to data branch
+        if: steps.scrape.outputs.skipped != 'true'
         run: |
           set -e
           git config user.name "github-actions[bot]"
@@ -81,9 +85,8 @@ jobs:
         run: gh api --method PUT "repos/${{ github.repository }}/actions/workflows/schedule.yml/enable"
 
       - name: Delete old workflow runs
-        # ~96 запусків на добу, тож лишаємо 50 найновіших (~12 год, щоб було де
-        # глянути лог збою), старіші видаляємо. Не більше 100 за раз: GITHUB_TOKEN
-        # має ліміт 1000 запитів/год на репозиторій; накопичене зникне за кілька запусків.
+        # Лишаємо запуски за останні 3 дні (~290 при запуску раз на 15 хв), старіші
+        # видаляємо. Не більше 100 за раз: GITHUB_TOKEN має ліміт 1000 запитів/год.
         # Збій прибирання не має валити сам скрейп — тому continue-on-error.
         if: ${{ !cancelled() }}
         continue-on-error: true
@@ -92,8 +95,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh run list --workflow schedule.yml --limit 150 --json databaseId,status \
-            --jq '.[50:][] | select(.status == "completed") | .databaseId' > "$RUNNER_TEMP/old_runs"
+          gh run list --workflow schedule.yml --status completed --limit 100 \
+            --created "<$(date -u -d '3 days ago' +%FT%TZ)" \
+            --json databaseId --jq '.[].databaseId' > "$RUNNER_TEMP/old_runs"
           while read -r id; do
             gh api --silent --method DELETE "repos/$GH_REPO/actions/runs/$id" || true
           done < "$RUNNER_TEMP/old_runs"

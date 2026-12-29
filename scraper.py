@@ -61,6 +61,13 @@ _STATE = {
 # Оголошення про аварійні/екстрені відключення у видимому тексті сторінки.
 _EMERGENCY_RE = re.compile(r"(?:аварійн|екстрен)[^.!?\n]{0,60}?(?:відключен|вимкнен)", re.IGNORECASE)
 
+# Чинне оголошення, а не просто згадка (пункт меню, довідка, новина): поряд зі згадкою
+# аварійних має бути або "введено", або "графіки не діють". Живий текст 2026-12-29:
+# "За наказом НЕК Укренерго введені екстрені відключення електроенергії. Графіки
+# відключень при цьому не діють."
+_ACTIVE_RE = re.compile(r"введен|запроваджен|застосован|графік[^.!?]{0,60}не ді(?:ють|є)", re.IGNORECASE)
+_CANCELLED_RE = re.compile(r"скасован|припинен|завершен", re.IGNORECASE)
+
 # Оголошення буває картинкою (2026-12-29) — тоді зачіпка лише в alt або імені файлу.
 _EMERGENCY_IMAGE_RE = re.compile(r"аварійн|екстрен|avari[ij]|ekstren|emergency", re.IGNORECASE)
 
@@ -73,7 +80,8 @@ _IMAGES_JS = """() => [...document.images]
 
 
 class EmergencyOutagesError(Exception):
-    """На сайті оголошено аварійні відключення, графіка (`fact`) немає — пропускаємо."""
+    """Графіка (`fact`) немає, є лише непряма згадка аварійних (картинка, меню) — для
+    публікації цього замало, запуск пропускаємо."""
 
 
 def find_emergency_notice(text: str) -> str | None:
@@ -82,6 +90,17 @@ def find_emergency_notice(text: str) -> str | None:
     if m is None:
         return None
     return " ".join(text[max(0, m.start() - 60) : m.end() + 100].split())
+
+
+def find_active_emergency(text: str) -> str | None:
+    """Оголошення про ЧИННІ аварійні відключення або None. Суворіше за
+    find_emergency_notice(): за цим результатом бот пише в канал, тож сама згадка чи
+    новина про скасування сюди потрапити не має."""
+    for m in _EMERGENCY_RE.finditer(text):
+        around = " ".join(text[max(0, m.start() - 60) : m.end() + 100].split())
+        if _ACTIVE_RE.search(around) and not _CANCELLED_RE.search(around):
+            return around
+    return None
 
 
 def find_emergency_image(images: list[str]) -> str | None:
@@ -100,8 +119,8 @@ def _looks_blocked(html: str) -> bool:
     return "_incapsula_resource" in low or "incapsula" in low or "request unsuccessful" in low
 
 
-def scrape_fact(region: str, attempts: int = 3, timeout_ms: int = 60_000) -> dict:
-    """fact із кількома спробами. Дані вбудовані у HTML, тож networkidle не
+def scrape_fact(region: str, attempts: int = 3, timeout_ms: int = 60_000) -> tuple[dict | None, str | None]:
+    """(fact, оголошення про чинні аварійні) із кількома спробами; хоча б одне не None. Дані вбудовані у HTML, тож networkidle не
     обовʼязковий (на сторінці ДТЕК бувають довгі запити/реклама, що не дають йому
     настати) — чекаємо його мʼяко, далі коротка пауза на можливий JS-челендж. Якщо
     прийшла заглушка Imperva — перезавантажуємо. Фінальний збій — із діагностикою в
@@ -114,7 +133,9 @@ def scrape_fact(region: str, attempts: int = 3, timeout_ms: int = 60_000) -> dic
             page = browser.new_page()
             for attempt in range(1, attempts + 1):
                 try:
-                    page.goto(url, wait_until="load", timeout=timeout_ms)
+                    # Не "load": під час аварійних сайт перевантажений, і подія load через
+                    # один завислий ресурс не настає й за 60 с, хоча HTML уже є.
+                    page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
                     try:
                         page.wait_for_load_state("networkidle", timeout=15_000)
                     except PlaywrightTimeoutError:
@@ -126,16 +147,19 @@ def scrape_fact(region: str, attempts: int = 3, timeout_ms: int = 60_000) -> dic
                         print(f"[спроба {attempt}/{attempts}] {last_err} — перезавантажую…")
                         page.wait_for_timeout(5_000)
                         continue
-                    if _FACT_RE.search(html) is None:
-                        # Лише коли графіка нема: сама згадка аварійних відключень
-                        # (меню, довідка) не має ховати наявний графік. inner_text —
-                        # тільки видимий текст, без прихованих блоків і скриптів.
-                        notice = find_emergency_notice(
-                            page.inner_text("body")
-                        ) or find_emergency_image(page.evaluate(_IMAGES_JS))
-                        if notice is not None:
-                            raise EmergencyOutagesError(notice)
-                    return extract_fact(html)
+                    # inner_text — тільки видимий текст, без прихованих блоків і скриптів.
+                    text = page.inner_text("body")
+                    active = find_active_emergency(text)
+                    if _FACT_RE.search(html) is not None:
+                        # Чинне оголошення важливіше за графік, навіть якщо той лишився
+                        # на сторінці; сама згадка аварійних (меню) його не ховає.
+                        return extract_fact(html), active
+                    if active is not None:
+                        return None, active
+                    hint = find_emergency_notice(text) or find_emergency_image(page.evaluate(_IMAGES_JS))
+                    if hint is not None:
+                        raise EmergencyOutagesError(hint)
+                    return extract_fact(html), None  # кине ValueError -> повторна спроба
                 except (PlaywrightError, ValueError) as e:
                     # PlaywrightError — база і для TimeoutError, і для мережевих
                     # net::ERR_* з goto(): вони теж варті повторної спроби.
@@ -242,11 +266,16 @@ def _fmt(hour: float) -> str:
     return f"{h:02d}:{m:02d}"
 
 
-def build_schedule(fact: dict, region: str, groups: list[str], now: datetime) -> dict:
+def build_schedule(
+    fact: dict | None, region: str, groups: list[str], now: datetime, emergency_notice: str | None = None
+) -> dict:
+    """emergency_notice не None — діють аварійні відключення: сьогоднішній графік не діє
+    (today=null), завтрашній лишається, якщо його опубліковано."""
     today = now.date()
     tomorrow = today + timedelta(days=1)
-    by_date = _data_by_date(fact)
-    today_dict = by_date.get(today)
+    by_date = _data_by_date(fact or {})
+    emergency = emergency_notice is not None
+    today_dict = None if emergency else by_date.get(today)
     tomorrow_dict = by_date.get(tomorrow)
     return {
         "version": 1,
@@ -255,6 +284,8 @@ def build_schedule(fact: dict, region: str, groups: list[str], now: datetime) ->
         "region": region,
         "today_date": today.isoformat(),
         "tomorrow_date": tomorrow.isoformat(),
+        "emergency": emergency,
+        "emergency_notice": emergency_notice,
         "groups": {
             g: {
                 "today": parse_group_day(today_dict, g),
@@ -275,10 +306,10 @@ def main() -> None:
 
     groups = [g.strip() for g in args.groups.split(",") if g.strip()]
     try:
-        fact = scrape_fact(args.region)
+        fact, emergency_notice = scrape_fact(args.region)
     except EmergencyOutagesError as e:
         # Не збій: файли не пишемо, а workflow за цим прапорцем пропускає публікацію.
-        _annotate("notice", f"Аварійні відключення, графіка немає — пропускаю. На сайті: {e}")
+        _annotate("notice", f"Графіка немає, є лише згадка аварійних відключень — пропускаю. На сайті: {e}")
         if output := os.environ.get("GITHUB_OUTPUT"):
             with open(output, "a", encoding="utf-8") as f:
                 f.write("skipped=true\n")
@@ -288,14 +319,16 @@ def main() -> None:
         raise
 
     with open(args.raw_out, "w", encoding="utf-8") as f:
-        json.dump(fact, f, ensure_ascii=False, indent=2)
+        json.dump(fact or {}, f, ensure_ascii=False, indent=2)
 
-    schedule = build_schedule(fact, args.region, groups, datetime.now(KYIV_TZ))
+    schedule = build_schedule(fact, args.region, groups, datetime.now(KYIV_TZ), emergency_notice)
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(schedule, f, ensure_ascii=False, indent=2)
 
     # Коротка діагностика в лог Actions — одразу видно, чи розпарсилось.
-    print(f"OK: {args.out} — top-level fact keys: {sorted(fact.keys())[:6]}")
+    if emergency_notice is not None:
+        _annotate("notice", f"Діють аварійні відключення — публікую emergency=true. На сайті: {emergency_notice}")
+    print(f"OK: {args.out} — top-level fact keys: {sorted(fact or {})[:6]}")
     for g in groups:
         gd = schedule["groups"][g]
         print(f"  {g}: today={gd['today']} tomorrow={gd['tomorrow']}")

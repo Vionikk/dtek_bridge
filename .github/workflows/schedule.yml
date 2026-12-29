@@ -79,3 +79,22 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh api --method PUT "repos/${{ github.repository }}/actions/workflows/schedule.yml/enable"
+
+      - name: Delete old workflow runs
+        # ~96 запусків на добу, тож лишаємо 50 найновіших (~12 год, щоб було де
+        # глянути лог збою), старіші видаляємо. Не більше 100 за раз: GITHUB_TOKEN
+        # має ліміт 1000 запитів/год на репозиторій; накопичене зникне за кілька запусків.
+        # Збій прибирання не має валити сам скрейп — тому continue-on-error.
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 4
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh run list --workflow schedule.yml --limit 150 --json databaseId,status \
+            --jq '.[50:][] | select(.status == "completed") | .databaseId' > "$RUNNER_TEMP/old_runs"
+          while read -r id; do
+            gh api --silent --method DELETE "repos/$GH_REPO/actions/runs/$id" || true
+          done < "$RUNNER_TEMP/old_runs"
+          echo "Оброблено старих запусків: $(wc -l < "$RUNNER_TEMP/old_runs")"

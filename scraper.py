@@ -25,9 +25,11 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
@@ -87,10 +89,13 @@ def scrape_fact(region: str, attempts: int = 3, timeout_ms: int = 60_000) -> dic
                         page.wait_for_timeout(5_000)
                         continue
                     return extract_fact(html)
-                except (PlaywrightTimeoutError, ValueError) as e:
+                except (PlaywrightError, ValueError) as e:
+                    # PlaywrightError — база і для TimeoutError, і для мережевих
+                    # net::ERR_* з goto(): вони теж варті повторної спроби.
                     last_err = f"{type(e).__name__}: {e}"
                     print(f"[спроба {attempt}/{attempts}] не вдалось — {last_err}")
-                    page.wait_for_timeout(5_000)
+                    # Не page.wait_for_timeout(): на впалій сторінці він сам кине Error.
+                    time.sleep(5)
             try:
                 html = page.content()
                 diag = f"title={page.title()!r}, html_len={len(html)}, incapsula={_looks_blocked(html)}"

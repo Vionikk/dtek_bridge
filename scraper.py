@@ -119,6 +119,54 @@ def _looks_blocked(html: str) -> bool:
     return "_incapsula_resource" in low or "incapsula" in low or "request unsuccessful" in low
 
 
+# Скільки чекати, поки JS-челендж Incapsula сам себе пройде (cookie + reload).
+CHALLENGE_WAIT_MS = 25_000
+
+# Ховаємо типові ознаки автоматизації, по яких Imperva відрізняє headless від людини.
+_STEALTH_JS = """
+Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
+Object.defineProperty(navigator, 'languages', {get: () => ['uk-UA', 'uk', 'en-US', 'en']});
+Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
+window.chrome = window.chrome || {runtime: {}};
+"""
+
+
+def _new_context(browser):
+    """Контекст, схожий на звичайний десктопний Chrome з України. Headless Chromium
+    за замовчуванням шле "HeadlessChrome" в User-Agent — найочевидніша ознака бота.
+    Мажорну версію беремо з реального браузера, щоб UA не розходився з рушієм."""
+    major = (browser.version or "141").split(".")[0]
+    ua = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        f"(KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+    )
+    context = browser.new_context(
+        user_agent=ua,
+        locale="uk-UA",
+        timezone_id="Europe/Kyiv",
+        viewport={"width": 1366, "height": 768},
+        extra_http_headers={"Accept-Language": "uk-UA,uk;q=0.9,en-US;q=0.8,en;q=0.7"},
+    )
+    context.add_init_script(_STEALTH_JS)
+    return context
+
+
+def _wait_challenge(page, timeout_ms: int) -> str:
+    """Чекати, поки заглушка Imperva зміниться на справжню сторінку. Повертає
+    актуальний HTML (може й далі бути заглушкою — тоді вирішує викликач)."""
+    deadline = time.monotonic() + timeout_ms / 1000
+    html = page.content()
+    while time.monotonic() < deadline:
+        page.wait_for_timeout(2_000)
+        try:
+            html = page.content()
+        except PlaywrightError:
+            continue  # сторінка саме перезавантажується
+        if not _looks_blocked(html):
+            break
+    return html
+
+
 def scrape_fact(region: str, attempts: int = 3, timeout_ms: int = 60_000) -> tuple[dict | None, str | None]:
     """(fact, оголошення про чинні аварійні) із кількома спробами; хоча б одне не None. Дані вбудовані у HTML, тож networkidle не
     обовʼязковий (на сторінці ДТЕК бувають довгі запити/реклама, що не дають йому
@@ -128,10 +176,17 @@ def scrape_fact(region: str, attempts: int = 3, timeout_ms: int = 60_000) -> tup
     url = REGION_URLS[region]
     last_err = "невідомо"
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        # AutomationControlled вимикає navigator.webdriver-ознаку на рівні Blink.
+        browser = p.chromium.launch(headless=True, args=["--disable-blink-features=AutomationControlled"])
+        context = None
         try:
-            page = browser.new_page()
             for attempt in range(1, attempts + 1):
+                # Свіжий контекст на кожну спробу: якщо Imperva видала "погану" cookie,
+                # вона не тягнеться в наступну спробу.
+                if context is not None:
+                    context.close()
+                context = _new_context(browser)
+                page = context.new_page()
                 try:
                     # Не "load": під час аварійних сайт перевантажений, і подія load через
                     # один завислий ресурс не настає й за 60 с, хоча HTML уже є.
@@ -143,9 +198,14 @@ def scrape_fact(region: str, attempts: int = 3, timeout_ms: int = 60_000) -> tup
                     page.wait_for_timeout(3_000)
                     html = page.content()
                     if _looks_blocked(html):
+                        # JS-челендж Incapsula сам ставить cookie й перезавантажує сторінку —
+                        # даємо йому час замість одразу робити новий goto().
+                        html = _wait_challenge(page, CHALLENGE_WAIT_MS)
+                    if _looks_blocked(html):
                         last_err = "сторінка схожа на заглушку Imperva/Incapsula"
-                        print(f"[спроба {attempt}/{attempts}] {last_err} — перезавантажую…")
-                        page.wait_for_timeout(5_000)
+                        print(f"[спроба {attempt}/{attempts}] {last_err} — нова спроба з чистим контекстом…")
+                        print(f"    заглушка ({len(html)} байт): {' '.join(html.split())[:400]}")
+                        time.sleep(5)
                         continue
                     # inner_text — тільки видимий текст, без прихованих блоків і скриптів.
                     text = page.inner_text("body")
@@ -172,10 +232,15 @@ def scrape_fact(region: str, attempts: int = 3, timeout_ms: int = 60_000) -> tup
                 diag = f"title={page.title()!r}, html_len={len(html)}, incapsula={_looks_blocked(html)}"
                 diag += f", текст={' '.join(page.inner_text('body').split())[:300]!r}"
                 diag += f", зображення={page.evaluate(_IMAGES_JS)[:5]}"
+                # Заглушка Imperva крихітна (~1 КБ) — показуємо її цілком: incident ID
+                # означає жорсткий блок по IP, скрипт із cookie — непройдений JS-челендж.
+                diag += f", html={' '.join(html.split())[:1000]!r}"
             except Exception:
                 diag = "сторінку не вдалося прочитати"
             raise RuntimeError(f"не отримав fact за {attempts} спроб ({last_err}); {diag}")
         finally:
+            if context is not None:
+                context.close()
             browser.close()
 
 
